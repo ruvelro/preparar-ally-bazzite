@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  preparar-ally-bazzite.sh  ·  v1.0 (11-12-2026)
+#  preparar-ally-bazzite.sh  ·  v1.1 (11-12-2026)
 #
 #  Deja una ROG Ally (o cualquier equipo con Bazzite/SteamOS) lista para
 #  jugar a todo desde el modo juego de Steam:
@@ -18,11 +18,16 @@
 #  Flatpak va en modo usuario (sin sudo) y se añade solo a Steam como
 #  «juego no de Steam» para lanzarlo desde el modo juego.
 #
+#  Nexus Launcher y cada juego que instales en él también aparecen solos
+#  en Steam: el script deja instalado «nexus-a-steam» y un temporizador
+#  que los añade en cuanto terminan de instalarse.
+#
 #  USO (en MODO ESCRITORIO, desde Konsole, sin sudo):
 #      curl -fsSL https://raw.githubusercontent.com/ruvelro/preparar-ally-bazzite/main/preparar-ally-bazzite.sh | bash
 #  o, con el archivo descargado:
 #      bash preparar-ally-bazzite.sh            # menú para elegir
 #      bash preparar-ally-bazzite.sh --todo     # solo lo recomendado, sin preguntar
+#      bash preparar-ally-bazzite.sh --steam    # solo repara la integración con Steam
 #
 #  Repositorio y documentación: https://github.com/ruvelro/preparar-ally-bazzite
 #
@@ -30,10 +35,13 @@
 #  salta o se actualiza; no toca juegos, partidas ni ajustes.
 # =============================================================================
 set -euo pipefail
+umask 022   # nada de lo que se cree debe ser escribible por otros (Nexus lo exige)
 
 NEXUS_INSTALLER="https://raw.githubusercontent.com/domsvoboda/nexus-launcher/main/scripts/install.sh"
 NEXUS_DIR="$HOME/.local/opt/xodus-nexus"
 NEXUS_CMD="$HOME/.local/bin/xodus-nexus"
+NEXUS_SYNC="$HOME/.local/bin/nexus-a-steam"
+SYSTEMD_USER="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 GFN_REPO="https://international.download.nvidia.com/GFNLinux/flatpak/geforcenow.flatpakrepo"
 
 # id|Etiqueta|recomendado(on/off)|flatpak-id (vacío si no es Flatpak)
@@ -65,6 +73,218 @@ campo() { local IFS='|' f; read -r -a f <<<"$1"; printf '%s' "${f[$2]:-}"; }
 fp_id() { local e; for e in "${CATALOGO[@]}"; do if [[ "$(campo "$e" 0)" == "$1" ]]; then campo "$e" 3; fi; done; return 0; }
 etiqueta() { local e; for e in "${CATALOGO[@]}"; do if [[ "$(campo "$e" 0)" == "$1" ]]; then campo "$e" 1; fi; done; return 0; }
 fp_instalado() { flatpak info "$1" >/dev/null 2>&1; }
+
+
+# ------------------------------------------------ Integración Nexus ↔ Steam
+nexus_userdata() {  # carpeta de datos de Nexus Launcher (~/.config/Nexus Launcher)
+  local base="${XDG_CONFIG_HOME:-$HOME/.config}" f
+  if [[ -d "$base/Nexus Launcher" ]]; then printf '%s' "$base/Nexus Launcher"; return 0; fi
+  f="$(find "$base" -maxdepth 3 -path '*/shortcuts/launch-game' -print -quit 2>/dev/null || true)"
+  [[ -n "$f" ]] && { dirname "$(dirname "$f")"; return 0; }
+  return 1
+}
+
+# Nexus se niega a tocar carpetas o archivos que otros puedan modificar. En
+# Bazzite (base Fedora) la terminal crea las cosas con permisos de grupo, y
+# eso basta para que su botón «Add to Steam» falle. Aquí solo se QUITA el
+# permiso de escritura a grupo/otros en rutas tuyas; nada más.
+arreglar_permisos() {
+  local p n=0 ud root
+  local -a rutas=("$HOME/.local/share/applications" "$HOME/.local/bin" "$NEXUS_DIR")
+  if ud="$(nexus_userdata)"; then
+    rutas+=("$ud" "$ud/shortcuts" "$ud/shortcuts/steam" "$ud/shortcuts/icons")
+  fi
+  for root in "$HOME/.local/share/Steam" "$HOME/.steam/steam"; do
+    root="$(readlink -f "$root" 2>/dev/null || true)"
+    [[ -d "$root" ]] || continue
+    rutas+=("$root" "$root/userdata")
+    for p in "$root"/userdata/*/ "$root"/userdata/*/config "$root"/userdata/*/config/grid \
+             "$root"/userdata/*/config/shortcuts.vdf; do
+      rutas+=("${p%/}")
+    done
+  done
+  for p in "${rutas[@]}"; do
+    [[ -e "$p" && ! -L "$p" && -O "$p" ]] || continue
+    if [[ -n "$(find "$p" -maxdepth 0 -perm /022 2>/dev/null)" ]]; then
+      chmod go-w "$p" && n=$((n + 1))
+    fi
+  done
+  # Señal que usa Steam para aceptar accesos nuevos: debe estar vacía y ser solo tuya.
+  local s=/tmp/addnonsteamgamefile
+  if [[ -e "$s" && -O "$s" ]]; then
+    if [[ -s "$s" || -L "$s" ]]; then rm -f "$s"; n=$((n + 1))
+    elif [[ -n "$(find "$s" -maxdepth 0 -perm /022 2>/dev/null)" ]]; then chmod 600 "$s"; n=$((n + 1)); fi
+  fi
+  if [[ $n -gt 0 ]]; then ok "Permisos corregidos en $n rutas (Nexus las rechazaba)"; else ok "Permisos correctos"; fi
+}
+
+instalar_sincronizador() {
+  mkdir -p "$(dirname "$NEXUS_SYNC")"
+  cat > "$NEXUS_SYNC" <<'NEXUS_A_STEAM'
+#!/usr/bin/env bash
+# =============================================================================
+#  nexus-a-steam · parte de https://github.com/ruvelro/preparar-ally-bazzite
+#
+#  Añade a Steam, como «juego no de Steam», Nexus Launcher y cada juego que
+#  tengas instalado en él. Usa el mismo lanzador que el botón «Add to Steam»
+#  de Nexus, así que el juego arranca desde el modo juego con todo lo de
+#  SteamOS (gamescope, overlay, mando, rendimiento…).
+#
+#    nexus-a-steam           añade lo que falte y lo cuenta
+#    nexus-a-steam --auto    igual, en silencio (lo usa el temporizador)
+#    nexus-a-steam --forzar  reintenta también lo que ya añadió antes
+#
+#  Necesita Steam abierto. No duplica: si un juego ya está en Steam (también
+#  si lo añadiste con el botón de Nexus) lo salta. Si borras un acceso en
+#  Steam, no lo vuelve a crear salvo con --forzar.
+# =============================================================================
+set -uo pipefail
+umask 077
+AUTO=0; FORZAR=0
+for a in "$@"; do case "$a" in --auto) AUTO=1 ;; --forzar) FORZAR=1 ;; esac; done
+say() { [[ $AUTO -eq 1 ]] || printf '%s\n' "$*"; }
+
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/nexus-a-steam"
+mkdir -p "$STATE/desktop"
+
+base="${XDG_CONFIG_HOME:-$HOME/.config}"
+UD="$base/Nexus Launcher"
+if [[ ! -f "$UD/shortcuts/launch-game" ]]; then
+  f="$(find "$base" -maxdepth 3 -path '*/shortcuts/launch-game' -print -quit 2>/dev/null)"
+  [[ -n "$f" ]] && UD="$(dirname "$(dirname "$f")")"
+fi
+GAME_ENTRY="$UD/shortcuts/launch-game"
+NEXUS_ENTRY="$UD/shortcuts/launch-nexus"
+STATE_JSON="$UD/launcher-state.json"
+
+if [[ ! -f "$GAME_ENTRY" || ! -f "$NEXUS_ENTRY" ]]; then
+  say "Todavía no hay lanzadores de Nexus: abre Nexus Launcher una vez y vuelve a probar."
+  exit 0
+fi
+if ! pgrep -x steam >/dev/null 2>&1; then
+  say "Steam no está abierto: ábrelo y vuelve a probar."
+  exit 0
+fi
+# En modo automático, solo trabaja si la biblioteca de Nexus ha cambiado.
+if [[ $AUTO -eq 1 && -f "$STATE/ultimo" && -f "$STATE_JSON" && ! "$STATE_JSON" -nt "$STATE/ultimo" ]]; then
+  exit 0
+fi
+
+en_steam() {
+  local f
+  for f in "$HOME"/.local/share/Steam/userdata/*/config/shortcuts.vdf "$HOME"/.steam/steam/userdata/*/config/shortcuts.vdf; do
+    [[ -f "$f" ]] && grep -aqF -- "$1" "$f" && return 0
+  done
+  return 1
+}
+ya_hecho() { [[ $FORZAR -eq 0 ]] && grep -qxF -- "$1" "$STATE/anadidos" 2>/dev/null; }
+
+# Argumento entre comillas para la línea Exec de un .desktop (igual que Nexus).
+darg() {
+  local v="$1"
+  v="${v//\\/\\\\}"; v="${v//\"/\\\"}"; v="${v//\`/\\\`}"; v="${v//\$/\\\$}"; v="${v//%/%%}"
+  v="\"$v\""; v="${v//\\/\\\\}"
+  printf '%s' "$v"
+}
+
+anadir() {  # $1 clave · $2 nombre · $3 lanzador · $4 argumento · $5 icono
+  local clave="$1" nombre="$2" entry="$3" arg="$4" icono="$5" f url
+  f="$STATE/desktop/$clave.desktop"
+  nombre="$(printf '%s' "$nombre" | tr -d '\000-\037\177' | cut -c1-200)"
+  printf '[Desktop Entry]\nType=Application\nName=%s\nExec=/bin/sh %s%s\nPath=%s\nIcon=%s\nTerminal=false\nCategories=Game;\n' \
+    "$nombre" "$(darg "$entry")" "${arg:+ $arg}" "$(dirname "$entry")" "$icono" > "$f"
+  # Mismo protocolo que «Añadir a Steam» de SteamOS: señal vacía + enlace steam://
+  rm -f /tmp/addnonsteamgamefile 2>/dev/null
+  : > /tmp/addnonsteamgamefile
+  url="steam://addnonsteamgame/$(python3 -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1],safe=""))' "$f")"
+  if timeout 20 steam "$url" >/dev/null 2>&1; then
+    printf '%s\n' "$clave" >> "$STATE/anadidos"
+    say "  ✔ $nombre"
+    sleep 3
+    return 0
+  fi
+  say "  ! No he podido añadir $nombre"
+  return 1
+}
+
+lista=""
+if [[ -f "$STATE_JSON" ]]; then
+  # Si Nexus está escribiendo el archivo justo ahora, se reintenta en la próxima pasada.
+  lista="$(python3 - "$STATE_JSON" <<'PY'
+import json, re, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+for g in data.get("games", []):
+    gid = str(g.get("id", ""))
+    if g.get("installState") == "ready" and re.fullmatch(r"[a-f0-9]{16}", gid):
+        title = re.sub(r"[\x00-\x1f\x7f\t]", " ", str(g.get("title") or "")).strip()[:200]
+        print(gid + "\t" + (title or "Juego de Nexus Launcher"))
+PY
+)" 2>/dev/null || { say "Nexus está guardando su biblioteca; vuelve a probar en unos segundos."; exit 0; }
+fi
+
+n=0
+if ! en_steam "launch-nexus" && ! ya_hecho launcher; then
+  anadir launcher "Nexus Launcher" "$NEXUS_ENTRY" "" "$UD/shortcuts/nexus.png" && n=$((n + 1))
+fi
+while IFS=$'\t' read -r gid titulo; do
+  [[ -n "$gid" ]] || continue
+  en_steam "$gid" && continue
+  ya_hecho "$gid" && continue
+  icono="$UD/shortcuts/icons/$gid.png"; [[ -f "$icono" ]] || icono="$UD/shortcuts/nexus.png"
+  anadir "$gid" "$titulo" "$GAME_ENTRY" "$gid" "$icono" && n=$((n + 1))
+done <<< "$lista"
+
+touch "$STATE/ultimo"
+if [[ $n -gt 0 ]]; then
+  say "Añadidos a Steam: $n. Están en Biblioteca → No de Steam."
+else
+  say "Nada nuevo: Nexus Launcher y tus juegos instalados ya están en Steam."
+fi
+NEXUS_A_STEAM
+  chmod 755 "$NEXUS_SYNC"
+  ok "Instalado «nexus-a-steam» (añade Nexus y sus juegos a Steam)"
+
+  # Temporizador: cada minuto mira si hay juegos nuevos en Nexus y los añade.
+  if command -v systemctl >/dev/null && systemctl --user show-environment >/dev/null 2>&1; then
+    mkdir -p "$SYSTEMD_USER"
+    cat > "$SYSTEMD_USER/nexus-a-steam.service" <<'UNIT'
+[Unit]
+Description=Añade a Steam los juegos instalados en Nexus Launcher
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/nexus-a-steam --auto
+UNIT
+    cat > "$SYSTEMD_USER/nexus-a-steam.timer" <<'UNIT'
+[Unit]
+Description=Revisa cada minuto si hay juegos nuevos de Nexus Launcher para Steam
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target
+UNIT
+    if systemctl --user daemon-reload && systemctl --user enable --now nexus-a-steam.timer >/dev/null 2>&1; then
+      ok "Temporizador activo: los juegos que instales en Nexus aparecerán solos en Steam"
+    else
+      warn "No he podido activar el temporizador; usa «nexus-a-steam» a mano tras instalar juegos."
+    fi
+  else
+    warn "Sin systemd de usuario: ejecuta «nexus-a-steam» a mano tras instalar juegos."
+  fi
+}
+
+abrir_steam() {
+  if ! pgrep -x steam >/dev/null 2>&1; then
+    ok "Abriendo Steam en segundo plano…"
+    setsid steam -silent >/dev/null 2>&1 < /dev/null &
+    for _ in $(seq 1 45); do pgrep -x steam >/dev/null 2>&1 && break; sleep 1; done
+    sleep 15   # margen para que termine de iniciar sesión
+  fi
+}
 
 # ======================================================== 1. Comprobaciones
 step "1 · Comprobando el sistema"
@@ -101,6 +321,20 @@ if command -v steam >/dev/null || [[ -d "$HOME/.local/share/Steam" ]]; then
   STEAM_NATIVO=1; ok "Steam nativo encontrado"
 else
   warn "No encuentro el Steam nativo: no podré añadir accesos directos a Steam."
+fi
+
+# ======================================================== Modo --steam
+if [[ "${1:-}" == "--steam" ]]; then
+  step "Reparando la integración de Nexus Launcher con Steam"
+  [[ -x "$NEXUS_CMD" ]] || die "Nexus Launcher no está instalado. Ejecuta el script sin --steam."
+  arreglar_permisos
+  instalar_sincronizador
+  if [[ $STEAM_NATIVO -eq 1 ]]; then
+    abrir_steam
+    "$NEXUS_SYNC" | sed 's/^/  /' || true
+  fi
+  printf '\n  Vuelve al modo juego: Nexus Launcher y tus juegos estarán en Biblioteca → No de Steam.\n'
+  exit 0
 fi
 
 # ======================================================== 2. Elegir qué instalar
@@ -243,6 +477,8 @@ if [[ -n "${ELEGIDO[nexus]:-}" ]]; then
        && [[ -x "$NEXUS_CMD" ]]; then
       ok "Nexus Launcher instalado (AppImage verificado con SHA-512, en el menú de apps)"
       RESULTADO[nexus]="ok"
+      arreglar_permisos
+      instalar_sincronizador
     else
       warn "La instalación de Nexus ha fallado; revisa los mensajes de arriba."
       RESULTADO[nexus]="fallo"
@@ -284,15 +520,10 @@ done
 
 if [[ $STEAM_NATIVO -eq 0 ]]; then
   warn "Sin Steam nativo: añade las apps a mano desde Steam → Añadir un juego."
-elif [[ ${#PENDIENTES[@]} -eq 0 ]]; then
+elif [[ ${#PENDIENTES[@]} -eq 0 && "${RESULTADO[nexus]:-}" != "ok" ]]; then
   ok "Nada que añadir"
 else
-  if ! pgrep -x steam >/dev/null 2>&1; then
-    ok "Abriendo Steam en segundo plano…"
-    setsid steam -silent >/dev/null 2>&1 < /dev/null &
-    for _ in $(seq 1 45); do pgrep -x steam >/dev/null 2>&1 && break; sleep 1; done
-    sleep 15   # margen para que termine de iniciar sesión
-  fi
+  abrir_steam
   for id in "${PENDIENTES[@]}"; do
     app="$(fp_id "$id")"
     if ya_en_steam "$app"; then ok "$(etiqueta "$id"): ya estaba en Steam"; continue; fi
@@ -302,6 +533,9 @@ else
       warn "$(etiqueta "$id"): añádelo a mano (Steam → Añadir un juego → Añadir un juego que no es de Steam)"
     fi
   done
+  if [[ "${RESULTADO[nexus]:-}" == "ok" && -x "$NEXUS_SYNC" ]]; then
+    "$NEXUS_SYNC" | sed 's/^/  /' || true
+  fi
 fi
 
 # ======================================================== 7. Resumen
@@ -322,8 +556,10 @@ if [[ "${RESULTADO[nexus]:-}" == "ok" ]]; then
    1. Inicia sesión con tu cuenta de Microsoft (si se atasca en la
       passkey: «Continue in browser»). Crea/desbloquea la cartera si la pide.
    2. Settings → Nexus Runtime → instalar.
-   3. Settings → «Add Nexus Launcher to Steam».
-   4. En cada juego que instales: menú del juego → «Add to Steam».
+   3. Nada más: NO hace falta el botón «Add to Steam». Nexus Launcher y
+      cada juego que instales aparecerán solos en Steam en un minuto
+      (con Steam abierto; en el modo juego siempre lo está).
+      Para forzarlo al momento, en una terminal: nexus-a-steam
       No les fuerces ningún Proton en Steam: usan su propio runtime.
 EOF
 fi
